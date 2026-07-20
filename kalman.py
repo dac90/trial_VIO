@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 from pyproj import Transformer
 
-LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "AGZ_subset", "Log Files")
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "AGZ", "Log Files")
 
 # timestamps in this dataset are in microseconds (PX4/Pixhawk hrt_absolute_time
 # convention), so 10ms of tolerance is 10,000 units
@@ -341,6 +341,281 @@ def interpolate_onboard_orientation(t, log_dir=LOG_DIR):
     return _onboard_orientation_interpolator.interpolate(t)
 
 
+# ---------------------------------------------------------------------------
+# Phase 1: pure IMU strapdown integration (no filter, no covariance, no bias
+# estimation yet). Frame resolution (Phase 0) is deliberately deferred - this
+# integrates RawGyro/RawAccel directly and initializes from ground truth's
+# own (Q_CB/Q_WORLD_YAW_FIX-corrected) orientation, so any systematic
+# orientation error beyond plain IMU noise is expected and attributable to
+# that still-open gap, not necessarily a bug in the integration itself.
+# ---------------------------------------------------------------------------
+
+# Temporary fixed biases - Phase 1 has no bias estimation, these are supplied
+# constants, not derived from any filter.
+TEMP_GYRO_BIAS = np.array([-0.015, -0.027, 0.031])
+
+# A small, plausible pure sensor bias (gravity's contribution is no longer
+# folded in here - see GRAVITY_WORLD below, which the velocity update adds
+# back explicitly).
+TEMP_ACCEL_BIAS = np.array([0.6, -0.65, 0.6])
+
+# World-frame gravity vector (UTM world frame is Z-up, so gravity points
+# along -Z), added explicitly in the velocity update now that TEMP_ACCEL_BIAS
+# no longer cancels it on its own.
+GRAVITY_WORLD = np.array([0.0, 0.0, -9.81])
+
+
+def exp_quat(phi):
+    """Exponential map: rotation vector phi (axis * angle, radians) to a unit quaternion."""
+    angle = np.linalg.norm(phi)
+    if angle < 1e-8:
+        # small-angle approximation avoids a 0/0 division on the rotation axis
+        return np.array([1.0, phi[0] / 2, phi[1] / 2, phi[2] / 2])
+    axis = phi / angle
+    half = angle / 2.0
+    return np.array([np.cos(half), *(axis * np.sin(half))])
+
+
+def log_quat(q):
+    """Logarithmic map: unit quaternion [w, x, y, z] to a rotation vector (axis * angle, radians).
+
+    Inverse of exp_quat. q and -q represent the same rotation, so the
+    representative with non-negative scalar part is used, giving the
+    smaller of the two possible angles.
+    """
+    q = np.asarray(q, dtype=float)
+    if q[0] < 0:
+        q = -q
+    w = np.clip(q[0], -1.0, 1.0)
+    v = q[1:4]
+    v_norm = np.linalg.norm(v)
+    if v_norm < 1e-8:
+        return 2 * v
+    angle = 2 * np.arctan2(v_norm, w)
+    return (angle / v_norm) * v
+
+
+_raw_imu = None
+
+
+def _get_raw_imu(log_dir=LOG_DIR):
+    """Combined RawGyro + RawAccel samples: timestamp, gx/gy/gz (rad/s), ax/ay/az (m/s^2).
+
+    Both logs have the same number of rows at nearly (within ~1ms) the same
+    timestamps, so they're paired by row index rather than merged/interpolated.
+    """
+    global _raw_imu
+    if _raw_imu is None:
+        gyro = pd.read_csv(os.path.join(log_dir, "RawGyro.csv"))
+        gyro.columns = [c.strip() for c in gyro.columns]
+        accel = pd.read_csv(os.path.join(log_dir, "RawAccel.csv"))
+        accel.columns = [c.strip() for c in accel.columns]
+
+        timestamps = gyro["Timpstemp"].values.astype(float)
+        gyro_xyz = gyro[["x", "y", "z"]].values
+        accel_xyz = accel[["x", "y", "z"]].values
+
+        order = np.argsort(timestamps)
+        _raw_imu = (timestamps[order], gyro_xyz[order], accel_xyz[order])
+    return _raw_imu
+
+
+def _interp_imu_sample(t, timestamps, gyro, accel):
+    """Linearly interpolate gyro/accel at timestamp t, clamped at the ends."""
+    if t <= timestamps[0]:
+        return gyro[0], accel[0]
+    if t >= timestamps[-1]:
+        return gyro[-1], accel[-1]
+    i = np.searchsorted(timestamps, t) - 1
+    t0, t1 = timestamps[i], timestamps[i + 1]
+    alpha = (t - t0) / (t1 - t0)
+    g = gyro[i] + alpha * (gyro[i + 1] - gyro[i])
+    a = accel[i] + alpha * (accel[i + 1] - accel[i])
+    return g, a
+
+
+def _strapdown_step(p, v, q, dt_us, gyro0, gyro1, accel0, accel1, gyro_bias, accel_bias):
+    """One trapezoidal strapdown step from (p, v, q) over dt_us microseconds."""
+    dt = dt_us * 1e-6
+
+    omega_avg = 0.5 * (gyro0 + gyro1) - gyro_bias
+    accel_avg = 0.5 * (accel0 + accel1) - accel_bias
+
+    q_new = quat_multiply(q, exp_quat(omega_avg * dt))
+    q_new = q_new / np.linalg.norm(q_new)
+
+    # rotate the average specific force by the midpoint orientation (halfway
+    # through the interval) for second-order accuracy, matching the
+    # trapezoidal/midpoint preintegration scheme discussed earlier
+    q_mid = quat_multiply(q, exp_quat(omega_avg * dt * 0.5))
+    a_world = rotate_vector_by_quaternion(q_mid, accel_avg) + GRAVITY_WORLD
+
+    v_new = v + a_world * dt
+    p_new = p + 0.5 * (v + v_new) * dt
+
+    return p_new, v_new, q_new
+
+
+def integrate_imu_strapdown(t_start, t_end, p0, v0, q0, gyro_bias=TEMP_GYRO_BIAS,
+                             accel_bias=TEMP_ACCEL_BIAS, log_dir=LOG_DIR, return_trajectory=False):
+    """Integrate raw gyro/accel from t_start to t_end starting at (p0, v0, q0).
+
+    Uses every raw IMU sample strictly inside (t_start, t_end), plus the
+    (linearly interpolated) IMU reading at t_start and t_end themselves, so
+    the integrated window exactly matches the requested one regardless of
+    where it falls relative to the raw sample grid.
+    """
+    timestamps, gyro, accel = _get_raw_imu(log_dir)
+
+    i0 = np.searchsorted(timestamps, t_start)
+    i1 = np.searchsorted(timestamps, t_end)
+    inner_ts = timestamps[i0:i1]
+    inner_gyro = gyro[i0:i1]
+    inner_accel = accel[i0:i1]
+
+    g_start, a_start = _interp_imu_sample(t_start, timestamps, gyro, accel)
+    g_end, a_end = _interp_imu_sample(t_end, timestamps, gyro, accel)
+
+    node_ts = np.concatenate([[t_start], inner_ts, [t_end]])
+    node_gyro = np.vstack([g_start, inner_gyro, g_end])
+    node_accel = np.vstack([a_start, inner_accel, a_end])
+
+    p, v, q = np.asarray(p0, dtype=float), np.asarray(v0, dtype=float), np.asarray(q0, dtype=float)
+    traj = [(t_start, p.copy(), v.copy(), q.copy())]
+    for i in range(len(node_ts) - 1):
+        dt_us = node_ts[i + 1] - node_ts[i]
+        if dt_us <= 0:
+            continue
+        p, v, q = _strapdown_step(p, v, q, dt_us, node_gyro[i], node_gyro[i + 1],
+                                   node_accel[i], node_accel[i + 1], gyro_bias, accel_bias)
+        traj.append((node_ts[i + 1], p.copy(), v.copy(), q.copy()))
+
+    if return_trajectory:
+        return traj
+    return p, v, q
+
+
+def test_imu_strapdown_drift(window_seconds=3.0, n_windows=8, velocity_delta_seconds=0.5, log_dir=LOG_DIR):
+    """Phase 1 validation: open-loop strapdown integration vs. ground truth over short windows.
+
+    For several starting timestamps spread across the flight: take ground
+    truth position/orientation at t_start (orientation via the Q_CB/
+    Q_WORLD_YAW_FIX-corrected pipeline), estimate initial velocity by
+    finite-differencing ground truth position, integrate forward
+    window_seconds of raw IMU, then compare the endpoint against ground
+    truth at t_end. Prints position error (m) and orientation error
+    (geodesic degrees) per window.
+    """
+    timestamps, _, _ = _get_raw_imu(log_dir)
+    t0_candidates = np.linspace(timestamps[0], timestamps[-1] - window_seconds * 1e6, n_windows)
+
+    dv = velocity_delta_seconds * 1e6
+    print(f"{'t_start (s)':>12} {'pos err (m)':>12} {'orient err (deg)':>18}")
+    for t_start in t0_candidates:
+        t_end = t_start + window_seconds * 1e6
+
+        p0 = interpolate_ground_truth_position(t_start, log_dir)
+        q0 = interpolate_ground_truth_orientation(t_start, log_dir)
+        p_before = interpolate_ground_truth_position(t_start - dv, log_dir)
+        p_after = interpolate_ground_truth_position(t_start + dv, log_dir)
+        v0 = (p_after - p_before) / (2 * velocity_delta_seconds)
+
+        p_est, v_est, q_est = integrate_imu_strapdown(t_start, t_end, p0, v0, q0, log_dir=log_dir)
+
+        p_true = interpolate_ground_truth_position(t_end, log_dir)
+        q_true = interpolate_ground_truth_orientation(t_end, log_dir)
+
+        pos_err = np.linalg.norm(p_est - p_true)
+        dot = np.clip(np.abs(np.dot(q_est, q_true)), -1.0, 1.0)
+        orient_err_deg = np.degrees(2 * np.arccos(dot))
+
+        print(f"{t_start * 1e-6:12.1f} {pos_err:12.2f} {orient_err_deg:18.1f}")
+
+
+def get_delta_orientation_series(timestamps, log_dir=LOG_DIR):
+    """Per-step (t_i -> t_i+1) incremental rotation, IMU-integrated vs. ground truth (degrees).
+
+    The IMU side integrates gyro alone over just that one step, starting
+    from identity (q0 = [1,0,0,0]), so the result IS the relative rotation
+    the gyro reports for that step - no absolute orientation involved. This
+    sidesteps the still-open Phase 0 frame question entirely: it only checks
+    whether the *relative* rotation the gyro measured over a short interval
+    matches the *relative* rotation ground truth actually underwent, about
+    each axis, independent of what fixed frame offset the two are related by.
+    """
+    imu_deltas = []
+    gt_deltas = []
+    identity_q = np.array([1.0, 0.0, 0.0, 0.0])
+    for t0, t1 in zip(timestamps[:-1], timestamps[1:]):
+        _, _, q_imu_delta = integrate_imu_strapdown(t0, t1, np.zeros(3), np.zeros(3), identity_q, log_dir=log_dir)
+        imu_deltas.append(np.degrees(log_quat(q_imu_delta)))
+
+        q0 = interpolate_ground_truth_orientation(t0, log_dir)
+        q1 = interpolate_ground_truth_orientation(t1, log_dir)
+        q_gt_delta = quat_multiply(quat_conjugate(q0), q1)
+        gt_deltas.append(np.degrees(log_quat(q_gt_delta)))
+
+    return np.array(imu_deltas), np.array(gt_deltas)
+
+
+def get_delta_velocity_series(timestamps, velocity_delta_seconds=0.5, log_dir=LOG_DIR):
+    """Per-step (t_i -> t_i+1) change in velocity, IMU-integrated vs. ground truth (m/s).
+
+    Ground truth has no direct velocity signal, so it's estimated at each
+    endpoint by central-differencing ground-truth position. The IMU side
+    integrates accel alone over just that one step (v0 = 0), starting from
+    ground truth's own orientation at t_i so the accelerometer reading has
+    something to rotate by. Unlike the orientation comparison above, this
+    one is NOT fully decoupled from the open Phase 0 frame question - but
+    because each step re-starts from ground truth's orientation rather than
+    accumulating across the whole flight, a fixed frame offset would show up
+    here as a roughly consistent per-axis bias rather than growing drift.
+    """
+    dv = velocity_delta_seconds * 1e6
+
+    def gt_velocity(t):
+        p_before = interpolate_ground_truth_position(t - dv, log_dir)
+        p_after = interpolate_ground_truth_position(t + dv, log_dir)
+        return (p_after - p_before) / (2 * velocity_delta_seconds)
+
+    imu_deltas = []
+    gt_deltas = []
+    for t0, t1 in zip(timestamps[:-1], timestamps[1:]):
+        q0 = interpolate_ground_truth_orientation(t0, log_dir)
+        _, v_imu_delta, _ = integrate_imu_strapdown(t0, t1, np.zeros(3), np.zeros(3), q0, log_dir=log_dir)
+        imu_deltas.append(v_imu_delta)
+
+        gt_deltas.append(gt_velocity(t1) - gt_velocity(t0))
+
+    return np.array(imu_deltas), np.array(gt_deltas)
+
+
+def plot_delta_orientation_comparison(timestamps, imu_deltas_deg, gt_deltas_deg):
+    labels = ["Delta Rx (deg)", "Delta Ry (deg)", "Delta Rz (deg)"]
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(9, 7))
+    for i, ax in enumerate(axes):
+        ax.plot(timestamps[1:], gt_deltas_deg[:, i], label="Ground Truth", color="tab:blue")
+        ax.plot(timestamps[1:], imu_deltas_deg[:, i], label="IMU (gyro only)", color="tab:orange")
+        ax.set_ylabel(labels[i])
+        ax.legend()
+    axes[-1].set_xlabel("Timestamp")
+    fig.suptitle("Per-Step Delta Orientation: IMU vs Ground Truth")
+    return fig
+
+
+def plot_delta_velocity_comparison(timestamps, imu_deltas, gt_deltas):
+    labels = ["Delta Vx (m/s)", "Delta Vy (m/s)", "Delta Vz (m/s)"]
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(9, 7))
+    for i, ax in enumerate(axes):
+        ax.plot(timestamps[1:], gt_deltas[:, i], label="Ground Truth", color="tab:blue")
+        ax.plot(timestamps[1:], imu_deltas[:, i], label="IMU (accel only)", color="tab:orange")
+        ax.set_ylabel(labels[i])
+        ax.legend()
+    axes[-1].set_xlabel("Timestamp")
+    fig.suptitle("Per-Step Delta Velocity: IMU vs Ground Truth")
+    return fig
+
+
 def plot_position_comparison(timestamps, gt_positions, gps_positions):
     fig = plt.figure(figsize=(9, 7))
     ax = fig.add_subplot(111, projection="3d")
@@ -403,7 +678,7 @@ def plot_orientation_vectors_comparison(timestamps, gt_orientations, onboard_ori
 
 
 if __name__ == "__main__":
-    imgids = np.arange(1, 10002, 30)
+    imgids = np.arange(1, 80002, 30)
     timestamps = _get_ground_truth_timestamps()["timestamp"].values[imgids-1]
     gt_positions = np.array([interpolate_ground_truth_position(t) for t in timestamps])
     gt_orientations = np.array([interpolate_ground_truth_orientation(t) for t in timestamps])
@@ -412,4 +687,10 @@ if __name__ == "__main__":
     plot_position_comparison(timestamps, gt_positions, gps_positions)
     plot_orientation_comparison(timestamps, gt_orientations, onboard_orientations)
     plot_orientation_vectors_comparison(timestamps, gt_orientations, onboard_orientations)
+
+    imu_delta_orientations, gt_delta_orientations = get_delta_orientation_series(timestamps)
+    imu_delta_velocities, gt_delta_velocities = get_delta_velocity_series(timestamps)
+    plot_delta_orientation_comparison(timestamps, imu_delta_orientations, gt_delta_orientations)
+    plot_delta_velocity_comparison(timestamps, imu_delta_velocities, gt_delta_velocities)
+
     plt.show()

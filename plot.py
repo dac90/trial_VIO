@@ -18,7 +18,7 @@ def load_acc_df(acc_file):
     df = pd.read_csv(acc_file)
     df = df.sort_values("Timpstemp").reset_index(drop=True)
     df.columns = [c.strip() for c in df.columns.tolist()]
-    df[["x", "y", "z"]] = df[["x", "y", "z"]].rolling(window=15, center=True, min_periods=1).mean()
+    df[["Accel_x", "Accel_y", "Accel_z"]] = df[["Accel_x", "Accel_y", "Accel_z"]].rolling(window=15, center=True, min_periods=1).mean()
     return df
 
 # Load gyro data
@@ -26,19 +26,19 @@ gyro_file = "AGZ_subset/Log Files/RawAccel.csv"
 t_gyro, data = load_instrument_csv(gyro_file)
 
 
-ACC_FILE = "AGZ_subset/Log Files/RawAccel.csv"
-acc_df = load_acc_df(ACC_FILE)
-data = acc_df[["x", "y", "z"]].to_numpy()
+DATA_FILE = "AGZ_subset/Log Files/OnboardPose.csv"
+acc_df = load_acc_df(DATA_FILE)
+data = acc_df[["Accel_x", "Accel_y", "Accel_z"]].to_numpy()
 
 # 3D scatter plot
 fig = plt.figure(figsize=(10,8))
 ax = fig.add_subplot(111, projection='3d')
 
 ax.scatter(data[:,0], data[:,1], data[:,2], c=np.linspace(0,1,len(data)), cmap='viridis', s=5)
-ax.set_xlabel('Gyro X (rad/s)')
-ax.set_ylabel('Gyro Y (rad/s)')
-ax.set_zlabel('Gyro Z (rad/s)')
-ax.set_title('Gyroscope 3D Scatter Plot')
+ax.set_xlabel('X')
+ax.set_ylabel('Y')
+ax.set_zlabel('Z')
+ax.set_title('3D Scatter Plot')
 plt.show()
 
 print(data.min(axis=0))
